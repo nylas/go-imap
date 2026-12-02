@@ -2,7 +2,6 @@ package imapwire_test
 
 import (
 	"bufio"
-	"errors"
 	"strings"
 	"testing"
 
@@ -55,9 +54,9 @@ func TestRawList(t *testing.T) {
 		"({5}\r\n)(\r\n b)",
 	} {
 		dec := newTestDecoder(s + " rest\r\n")
-		raw, ok := dec.RawList(testRawListMax)
-		if !ok {
-			t.Errorf("RawList(%q) = %v", s, dec.Err())
+		raw, complete, ok := dec.RawList(testRawListMax)
+		if !ok || !complete {
+			t.Errorf("RawList(%q) = %v, complete %v", s, dec.Err(), complete)
 			continue
 		}
 		var rest string
@@ -75,7 +74,7 @@ func TestRawListUnterminated(t *testing.T) {
 		"(a {5}\r\nab",
 	} {
 		dec := newTestDecoder(s)
-		if raw, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
+		if raw, _, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
 			t.Errorf("RawList(%q) = %q, want an error", s, raw)
 		}
 	}
@@ -84,9 +83,9 @@ func TestRawListUnterminated(t *testing.T) {
 func TestNewRawDecoder(t *testing.T) {
 	dec := newTestDecoder("(a \"b\")\r\n")
 	dec.QuotedUTF8 = true
-	raw, ok := dec.RawList(testRawListMax)
-	if !ok {
-		t.Fatalf("RawList() = %v", dec.Err())
+	raw, complete, ok := dec.RawList(testRawListMax)
+	if !ok || !complete {
+		t.Fatalf("RawList() = %v, complete %v", dec.Err(), complete)
 	}
 	sub := dec.NewRawDecoder(raw)
 	if sub.QuotedUTF8 != true {
@@ -117,9 +116,9 @@ func TestRawListLiteralHeaders(t *testing.T) {
 		"(a {0000000000000000002}\r\nhi b)",
 	} {
 		dec := newTestDecoder(s + "\r\n")
-		raw, ok := dec.RawList(testRawListMax)
-		if !ok {
-			t.Errorf("RawList(%q) = %v", s, dec.Err())
+		raw, complete, ok := dec.RawList(testRawListMax)
+		if !ok || !complete {
+			t.Errorf("RawList(%q) = %v, complete %v", s, dec.Err(), complete)
 		} else if string(raw) != "(a {2}\r\nhi b)" || !dec.ExpectCRLF() {
 			t.Errorf("RawList(%q) = %q, want %q then CRLF", s, raw, "(a {2}\r\nhi b)")
 		}
@@ -130,7 +129,7 @@ func TestRawListNonSyncLiteral(t *testing.T) {
 	// A non-synchronizing literal is re-emitted as a plain one, and its bytes,
 	// parentheses included, are kept whole.
 	dec := newTestDecoder("(a {3+}\r\nx)y b)\r\n")
-	if raw, ok := dec.RawList(testRawListMax); !ok || string(raw) != "(a {3}\r\nx)y b)" {
+	if raw, complete, ok := dec.RawList(testRawListMax); !ok || !complete || string(raw) != "(a {3}\r\nx)y b)" {
 		t.Errorf("RawList with {3+} = %q, %v", raw, dec.Err())
 	}
 }
@@ -139,29 +138,54 @@ func TestRawListEscapedLineEnding(t *testing.T) {
 	// A backslash must not let a quoted string run on to the next line.
 	for _, s := range []string{"(\"a\\\n\" b)\r\n", "(\"a\\\r\n\" b)\r\n"} {
 		dec := newTestDecoder(s)
-		if raw, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
+		if raw, _, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
 			t.Errorf("RawList(%q) = %q, want an error", s, raw)
 		}
 	}
 	dec := newTestDecoder("(\"a\\\\\" b)\r\n")
-	if raw, ok := dec.RawList(testRawListMax); !ok || string(raw) != "(\"a\\\\\" b)" {
+	if raw, complete, ok := dec.RawList(testRawListMax); !ok || !complete || string(raw) != "(\"a\\\\\" b)" {
 		t.Errorf("RawList with an escaped backslash = %q, %v", raw, dec.Err())
 	}
 }
 
 func TestRawListBudget(t *testing.T) {
+	// Past the budget, the list is read to its end without being kept, so the
+	// decoder is left after it and the rest of the line still parses.
 	for _, s := range []string{
-		"(" + strings.Repeat("a ", 40) + ")\r\n",
-		"(\"" + strings.Repeat("a", 80) + "\")\r\n",
-		"(a {1000000}\r\n",
+		"(" + strings.Repeat("a ", 40) + ")",
+		"(\"" + strings.Repeat("a", 80) + "\")",
+		"(a {100}\r\n" + strings.Repeat("(", 100) + " b)",
+		"(a {" + strings.Repeat("0", 1000) + "5}\r\nhello b)",
 	} {
-		dec := newTestDecoder(s)
-		if raw, ok := dec.RawList(64); ok || !errors.Is(dec.Err(), imapwire.ErrRawListTooLarge) {
-			t.Errorf("RawList(%.20q…, 64) = %q, %v; want ErrRawListTooLarge", s, raw, dec.Err())
+		dec := newTestDecoder(s + " rest\r\n")
+		raw, complete, ok := dec.RawList(64)
+		var rest string
+		if !ok || complete || raw != nil {
+			t.Errorf("RawList(%.24q…, 64) = %q, complete %v, %v; want no bytes and complete false", s, raw, complete, dec.Err())
+		} else if !dec.ExpectSP() || !dec.ExpectAtom(&rest) || rest != "rest" || !dec.ExpectCRLF() {
+			t.Errorf("RawList(%.24q…, 64) left the decoder inside the list: %v", s, dec.Err())
 		}
 	}
 	dec := newTestDecoder("(a b)\r\n")
-	if raw, ok := dec.RawList(64); !ok || string(raw) != "(a b)" {
-		t.Errorf("RawList within the budget = %q, %v", raw, dec.Err())
+	if raw, complete, ok := dec.RawList(64); !ok || !complete || string(raw) != "(a b)" {
+		t.Errorf("RawList within the budget = %q, complete %v, %v", raw, complete, dec.Err())
+	}
+}
+
+func TestRawListLiteralSizeBounded(t *testing.T) {
+	// A zero-padded size far longer than the budget is summed as it is read, so
+	// it takes no memory, and the literal is read past.
+	header := "{" + strings.Repeat("0", 1<<20) + "5}\r\n"
+	dec := newTestDecoder("(a " + header + "hello b) rest\r\n")
+	raw, complete, ok := dec.RawList(1 << 10)
+	var rest string
+	if !ok || complete || raw != nil || !dec.ExpectSP() || !dec.ExpectAtom(&rest) || rest != "rest" {
+		t.Errorf("RawList with a 1 MiB size = %q, complete %v, %v", raw, complete, dec.Err())
+	}
+
+	// A size too large for int64 fails, as LiteralReader does.
+	dec = newTestDecoder("(a {99999999999999999999}\r\nx)\r\n")
+	if raw, _, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
+		t.Errorf("RawList with an overflowing size = %q, want an error", raw)
 	}
 }

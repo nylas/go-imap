@@ -261,3 +261,48 @@ func TestFetch_envelopeLiteralHeaders(t *testing.T) {
 		serverConn.Close()
 	}
 }
+
+func TestFetch_envelopeTooLarge(t *testing.T) {
+	// A valid envelope larger than the client keeps in memory gives a nil envelope,
+	// and the message's body and the next message still arrive.
+	const body = "Subject: hi\r\n\r\nhello"
+	var to strings.Builder
+	for i := 0; i < 26000; i++ {
+		to.WriteString(`("Recipient" NIL "user` + strconv.Itoa(i) + `" "example.org")`)
+	}
+	large := `(NIL "hi" (("Bob" NIL "bob" "example.org")) NIL NIL (` + to.String() + `) NIL NIL NIL "<x@example.org>")`
+	if len(large) <= 1<<20 {
+		t.Fatalf("test envelope is %d bytes, want more than 1 MiB", len(large))
+	}
+	good := `(NIL "next" (("Ann" NIL "ann" "example.org")) NIL NIL NIL NIL NIL NIL "<m@example.org>")`
+
+	clientConn, serverConn := net.Pipe()
+	client := imapclient.New(clientConn, nil)
+	defer client.Close()
+	defer serverConn.Close()
+
+	go func() {
+		serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"))
+		if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
+			return
+		}
+		serverConn.Write([]byte("* 1 FETCH (UID 1 ENVELOPE " + large + " BODY[] {" + strconv.Itoa(len(body)) + "}\r\n" + body + ")\r\n" +
+			"* 2 FETCH (UID 2 ENVELOPE " + good + " BODY[] {" + strconv.Itoa(len(body)) + "}\r\n" + body + ")\r\n" +
+			"T1 OK done\r\n"))
+	}()
+
+	options := &imap.FetchOptions{Envelope: true, BodySection: []*imap.FetchItemBodySection{{}}}
+	msgs, err := client.Fetch(imap.SeqSetNum(1, 2), options).Collect()
+	switch {
+	case err != nil:
+		t.Fatalf("Fetch() = %v", err)
+	case len(msgs) != 2 || msgs[0].UID != 1 || msgs[1].UID != 2:
+		t.Fatalf("Fetch() = %v, want UIDs 1 and 2", msgs)
+	case msgs[0].Envelope != nil:
+		t.Errorf("large envelope = %+v, want nil", msgs[0].Envelope)
+	case len(msgs[0].BodySection) != 1 || string(msgs[0].BodySection[0].Bytes) != body:
+		t.Errorf("body after the large envelope = %v, want the body", msgs[0].BodySection)
+	case msgs[1].Envelope == nil || msgs[1].Envelope.Subject != "next":
+		t.Errorf("next envelope = %+v", msgs[1].Envelope)
+	}
+}

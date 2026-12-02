@@ -871,8 +871,8 @@ func isMsgAttNameChar(ch byte) bool {
 }
 
 // maxEnvelopeBytes bounds the raw envelope readEnvelopeLenient keeps in memory,
-// literal payloads included. An envelope is a date, a subject, six address lists
-// and two message IDs, so a larger one fails the FETCH as it would have before.
+// literal headers and payloads included. A larger envelope is read past without
+// being kept and gives a nil envelope, so the rest of the FETCH still arrives.
 const maxEnvelopeBytes = 1 << 20
 
 // readEnvelopeLenient reads an envelope, or NIL, like readEnvelope, but gives a
@@ -881,16 +881,20 @@ const maxEnvelopeBytes = 1 << 20
 // fields in many shapes, and an error here would fail the whole FETCH and
 // close the connection, losing every message after this one. The envelope is
 // read whole first, by matching its parentheses, so the response can go on
-// after it, up to maxEnvelopeBytes. The message's other items, such as its body, still arrive, and
-// callers can parse the envelope from the body's header. An envelope that
-// doesn't end on its line still fails.
+// after it. An envelope larger than maxEnvelopeBytes is read past without being
+// kept, and gives a nil envelope too. The message's other items, such as its
+// body, still arrive, and callers can parse the envelope from the body's
+// header. An envelope that doesn't end on its line still fails.
 func readEnvelopeLenient(dec *imapwire.Decoder, options *Options) (*imap.Envelope, error) {
 	if !dec.PeekSpecial('(') {
 		return readEnvelope(dec, options)
 	}
-	raw, ok := dec.RawList(maxEnvelopeBytes)
+	raw, complete, ok := dec.RawList(maxEnvelopeBytes)
 	if !ok {
 		return nil, dec.Err()
+	} else if !complete {
+		// Too large to keep: RawList read past it, so the response goes on.
+		return nil, nil
 	}
 	sub := dec.NewRawDecoder(raw)
 	envelope, err := readEnvelope(sub, options)
