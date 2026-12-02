@@ -314,16 +314,32 @@ func (dec *Decoder) DiscardValue() bool {
 	return false
 }
 
+// ErrRawListTooLarge is the error RawList fails with when a list is longer than its budget.
+var ErrRawListTooLarge = errors.New("imapwire: list is too large")
+
 // RawList reads a parenthesized list and returns its raw bytes, parentheses
 // included, without decoding its contents. Quoted strings and literals are
-// skipped whole, so parentheses inside them don't count. It fails when the
-// list doesn't end on the current line, as when a quote is never closed.
-func (dec *Decoder) RawList() ([]byte, bool) {
+// skipped whole, so parentheses inside them don't count. Literals are read with
+// the decoder's own literal syntax, and re-emitted as "{n}" CRLF and their bytes.
+// It fails when the list doesn't end on the current line, as when a quote is
+// never closed, and with ErrRawListTooLarge when the list, literal payloads
+// included, would take more than maxBytes.
+func (dec *Decoder) RawList(maxBytes int64) ([]byte, bool) {
 	if !dec.ExpectSpecial('(') {
 		return nil, false
 	}
 	raw := []byte{'('}
 	for depth := 1; depth > 0; {
+		if int64(len(raw)) >= maxBytes {
+			return nil, dec.returnErr(ErrRawListTooLarge)
+		}
+		if dec.PeekSpecial('{') {
+			var ok bool
+			if raw, ok = dec.rawLiteral(raw, maxBytes); !ok {
+				return nil, false
+			}
+			continue
+		}
 		ch, ok := dec.readByte()
 		if !ok {
 			return nil, false
@@ -335,11 +351,7 @@ func (dec *Decoder) RawList() ([]byte, bool) {
 		case ')':
 			depth--
 		case '"':
-			if raw, ok = dec.rawQuoted(raw); !ok {
-				return nil, false
-			}
-		case '{':
-			if raw, ok = dec.rawLiteral(raw); !ok {
+			if raw, ok = dec.rawQuoted(raw, maxBytes); !ok {
 				return nil, false
 			}
 		case '\r', '\n':
@@ -350,74 +362,57 @@ func (dec *Decoder) RawList() ([]byte, bool) {
 }
 
 // rawQuoted appends the rest of a quoted string, closing quote included, to raw.
-func (dec *Decoder) rawQuoted(raw []byte) ([]byte, bool) {
+// A backslash escapes the byte after it, which must not end the line either.
+func (dec *Decoder) rawQuoted(raw []byte, maxBytes int64) ([]byte, bool) {
 	for {
+		if int64(len(raw)) >= maxBytes {
+			return nil, dec.returnErr(ErrRawListTooLarge)
+		}
 		ch, ok := dec.readByte()
 		if !ok {
 			return nil, false
+		}
+		escaped := ch == '\\'
+		if escaped {
+			raw = append(raw, ch)
+			if ch, ok = dec.readByte(); !ok {
+				return nil, false
+			}
 		}
 		if ch == '\r' || ch == '\n' {
 			return nil, dec.returnErr(fmt.Errorf("imapwire: quoted string doesn't end on its line"))
 		}
 		raw = append(raw, ch)
-		switch ch {
-		case '"':
+		if ch == '"' && !escaped {
 			return raw, true
-		case '\\':
-			escaped, ok := dec.readByte()
-			if !ok {
-				return nil, false
-			}
-			raw = append(raw, escaped)
 		}
 	}
 }
 
-// rawLiteral appends the rest of a literal, its size, "}", CRLF and its bytes, to raw.
-func (dec *Decoder) rawLiteral(raw []byte) ([]byte, bool) {
-	var size int64
-	digits := 0
-	ch, ok := dec.readByte()
-	for ok && ch >= '0' && ch <= '9' && digits < 18 {
-		raw = append(raw, ch)
-		size = size*10 + int64(ch-'0')
-		digits++
-		ch, ok = dec.readByte()
-	}
+// rawLiteral reads a literal with LiteralReader and appends it to raw as "{n}"
+// CRLF and its bytes. Its size is checked against maxBytes before its bytes are read.
+func (dec *Decoder) rawLiteral(raw []byte, maxBytes int64) ([]byte, bool) {
+	lit, nonSync, ok := dec.LiteralReader()
 	if !ok {
-		return nil, false
+		return nil, dec.Expect(false, "literal")
 	}
-	raw = append(raw, ch)
-	nonSync := ch == '+'
-	if nonSync {
-		if ch, ok = dec.readByte(); !ok {
-			return nil, false
-		}
-		raw = append(raw, ch)
-	}
-	if ch != '}' || digits == 0 {
-		return nil, dec.returnErr(fmt.Errorf("imapwire: invalid literal in a list"))
+	header := "{" + strconv.FormatInt(lit.Size(), 10) + "}\r\n"
+	if lit.Size() > maxBytes-int64(len(raw))-int64(len(header)) {
+		lit.cancel()
+		return nil, dec.returnErr(ErrRawListTooLarge)
 	}
 	if dec.CheckBufferedLiteralFunc != nil {
-		if err := dec.CheckBufferedLiteralFunc(size, nonSync); err != nil {
+		if err := dec.CheckBufferedLiteralFunc(lit.Size(), nonSync); err != nil {
+			lit.cancel()
 			return nil, dec.returnErr(err)
 		}
 	}
-	for _, want := range []byte("\r\n") {
-		if ch, ok = dec.readByte(); !ok {
-			return nil, false
-		} else if ch != want {
-			return nil, dec.returnErr(fmt.Errorf("imapwire: expected CRLF after a literal's size"))
-		}
-		raw = append(raw, ch)
+	raw = append(raw, header...)
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, lit); err != nil {
+		return nil, dec.returnErr(err)
 	}
-	for ; size > 0; size-- {
-		if ch, ok = dec.readByte(); !ok {
-			return nil, false
-		}
-		raw = append(raw, ch)
-	}
-	return raw, true
+	return append(raw, buf.Bytes()...), true
 }
 
 // NewRawDecoder returns a decoder over raw, such as bytes from RawList, with

@@ -870,20 +870,25 @@ func isMsgAttNameChar(ch byte) bool {
 	return ch != '[' && imapwire.IsAtomChar(ch)
 }
 
+// maxEnvelopeBytes bounds the raw envelope readEnvelopeLenient keeps in memory,
+// literal payloads included. An envelope is a date, a subject, six address lists
+// and two message IDs, so a larger one fails the FETCH as it would have before.
+const maxEnvelopeBytes = 1 << 20
+
 // readEnvelopeLenient reads an envelope, or NIL, like readEnvelope, but gives a
 // nil envelope instead of an error when the envelope's contents can't be
 // parsed. Servers send envelopes with stray SPs, unquoted strings and missing
 // fields in many shapes, and an error here would fail the whole FETCH and
 // close the connection, losing every message after this one. The envelope is
 // read whole first, by matching its parentheses, so the response can go on
-// after it. The message's other items, such as its body, still arrive, and
+// after it, up to maxEnvelopeBytes. The message's other items, such as its body, still arrive, and
 // callers can parse the envelope from the body's header. An envelope that
 // doesn't end on its line still fails.
 func readEnvelopeLenient(dec *imapwire.Decoder, options *Options) (*imap.Envelope, error) {
 	if !dec.PeekSpecial('(') {
 		return readEnvelope(dec, options)
 	}
-	raw, ok := dec.RawList()
+	raw, ok := dec.RawList(maxEnvelopeBytes)
 	if !ok {
 		return nil, dec.Err()
 	}

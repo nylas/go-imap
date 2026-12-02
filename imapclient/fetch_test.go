@@ -206,7 +206,7 @@ func TestFetch_envelopeMalformed(t *testing.T) {
 		client := imapclient.New(clientConn, nil)
 
 		go func() {
-			serverConn.Write([]byte("* OK ready\r\n"))
+			serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"))
 			if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
 				return
 			}
@@ -228,6 +228,33 @@ func TestFetch_envelopeMalformed(t *testing.T) {
 			t.Errorf("Fetch(ENVELOPE %v) body = %v, want the body", envelope, msgs[0].BodySection)
 		case msgs[1].Envelope == nil || msgs[1].Envelope.Subject != "next" || msgs[1].Envelope.MessageID != "m@example.org":
 			t.Errorf("Fetch(ENVELOPE %v) next envelope = %+v", envelope, msgs[1].Envelope)
+		}
+
+		client.Close()
+		serverConn.Close()
+	}
+}
+
+func TestFetch_envelopeLiteralHeaders(t *testing.T) {
+	// A literal in an envelope keeps the decoder's literal syntax: a SP before
+	// CRLF, a lone LF and a zero-padded size all decode the subject.
+	for _, header := range []string{"{2}\r\n", "{2} \r\n", "{2}\n", "{0000000000000000002}\r\n"} {
+		clientConn, serverConn := net.Pipe()
+		client := imapclient.New(clientConn, nil)
+
+		go func() {
+			serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"))
+			if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
+				return
+			}
+			serverConn.Write([]byte("* 1 FETCH (UID 1 ENVELOPE (NIL " + header + "hi NIL NIL NIL NIL NIL NIL NIL NIL))\r\nT1 OK done\r\n"))
+		}()
+
+		msgs, err := client.Fetch(imap.SeqSetNum(1), &imap.FetchOptions{Envelope: true}).Collect()
+		if err != nil {
+			t.Errorf("Fetch(subject literal %q) = %v", header, err)
+		} else if len(msgs) != 1 || msgs[0].Envelope == nil || msgs[0].Envelope.Subject != "hi" {
+			t.Errorf("Fetch(subject literal %q) = %+v, want subject hi", header, msgs)
 		}
 
 		client.Close()
