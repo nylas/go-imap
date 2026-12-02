@@ -677,7 +677,7 @@ func (c *Client) handleFetch(seqNum uint32) error {
 				return dec.Err()
 			}
 
-			envelope, err := readEnvelope(dec, &c.options)
+			envelope, err := readEnvelopeLenient(dec, &c.options)
 			if err != nil {
 				return fmt.Errorf("in envelope: %v", err)
 			}
@@ -870,6 +870,31 @@ func isMsgAttNameChar(ch byte) bool {
 	return ch != '[' && imapwire.IsAtomChar(ch)
 }
 
+// readEnvelopeLenient reads an envelope, or NIL, like readEnvelope, but gives a
+// nil envelope instead of an error when the envelope's contents can't be
+// parsed. Servers send envelopes with stray SPs, unquoted strings and missing
+// fields in many shapes, and an error here would fail the whole FETCH and
+// close the connection, losing every message after this one. The envelope is
+// read whole first, by matching its parentheses, so the response can go on
+// after it. The message's other items, such as its body, still arrive, and
+// callers can parse the envelope from the body's header. An envelope that
+// doesn't end on its line still fails.
+func readEnvelopeLenient(dec *imapwire.Decoder, options *Options) (*imap.Envelope, error) {
+	if !dec.PeekSpecial('(') {
+		return readEnvelope(dec, options)
+	}
+	raw, ok := dec.RawList()
+	if !ok {
+		return nil, dec.Err()
+	}
+	sub := dec.NewRawDecoder(raw)
+	envelope, err := readEnvelope(sub, options)
+	if err != nil || !sub.EOF() {
+		return nil, nil
+	}
+	return envelope, nil
+}
+
 func readEnvelope(dec *imapwire.Decoder, options *Options) (*imap.Envelope, error) {
 	var envelope imap.Envelope
 
@@ -1060,7 +1085,7 @@ func readBodyType1part(dec *imapwire.Decoder, typ string, options *Options) (*im
 	if strings.EqualFold(bs.Type, "message") && (strings.EqualFold(bs.Subtype, "rfc822") || strings.EqualFold(bs.Subtype, "global") && dec.PeekSpecial('(')) {
 		var msg imap.BodyStructureMessageRFC822
 
-		msg.Envelope, err = readEnvelope(dec, options)
+		msg.Envelope, err = readEnvelopeLenient(dec, options)
 		if err != nil {
 			return nil, err
 		}

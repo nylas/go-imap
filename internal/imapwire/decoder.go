@@ -2,6 +2,7 @@ package imapwire
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -311,6 +312,121 @@ func (dec *Decoder) DiscardValue() bool {
 
 	dec.Expect(false, "value")
 	return false
+}
+
+// RawList reads a parenthesized list and returns its raw bytes, parentheses
+// included, without decoding its contents. Quoted strings and literals are
+// skipped whole, so parentheses inside them don't count. It fails when the
+// list doesn't end on the current line, as when a quote is never closed.
+func (dec *Decoder) RawList() ([]byte, bool) {
+	if !dec.ExpectSpecial('(') {
+		return nil, false
+	}
+	raw := []byte{'('}
+	for depth := 1; depth > 0; {
+		ch, ok := dec.readByte()
+		if !ok {
+			return nil, false
+		}
+		raw = append(raw, ch)
+		switch ch {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case '"':
+			if raw, ok = dec.rawQuoted(raw); !ok {
+				return nil, false
+			}
+		case '{':
+			if raw, ok = dec.rawLiteral(raw); !ok {
+				return nil, false
+			}
+		case '\r', '\n':
+			return nil, dec.returnErr(fmt.Errorf("imapwire: list doesn't end on its line"))
+		}
+	}
+	return raw, true
+}
+
+// rawQuoted appends the rest of a quoted string, closing quote included, to raw.
+func (dec *Decoder) rawQuoted(raw []byte) ([]byte, bool) {
+	for {
+		ch, ok := dec.readByte()
+		if !ok {
+			return nil, false
+		}
+		if ch == '\r' || ch == '\n' {
+			return nil, dec.returnErr(fmt.Errorf("imapwire: quoted string doesn't end on its line"))
+		}
+		raw = append(raw, ch)
+		switch ch {
+		case '"':
+			return raw, true
+		case '\\':
+			escaped, ok := dec.readByte()
+			if !ok {
+				return nil, false
+			}
+			raw = append(raw, escaped)
+		}
+	}
+}
+
+// rawLiteral appends the rest of a literal, its size, "}", CRLF and its bytes, to raw.
+func (dec *Decoder) rawLiteral(raw []byte) ([]byte, bool) {
+	var size int64
+	digits := 0
+	ch, ok := dec.readByte()
+	for ok && ch >= '0' && ch <= '9' && digits < 18 {
+		raw = append(raw, ch)
+		size = size*10 + int64(ch-'0')
+		digits++
+		ch, ok = dec.readByte()
+	}
+	if !ok {
+		return nil, false
+	}
+	raw = append(raw, ch)
+	nonSync := ch == '+'
+	if nonSync {
+		if ch, ok = dec.readByte(); !ok {
+			return nil, false
+		}
+		raw = append(raw, ch)
+	}
+	if ch != '}' || digits == 0 {
+		return nil, dec.returnErr(fmt.Errorf("imapwire: invalid literal in a list"))
+	}
+	if dec.CheckBufferedLiteralFunc != nil {
+		if err := dec.CheckBufferedLiteralFunc(size, nonSync); err != nil {
+			return nil, dec.returnErr(err)
+		}
+	}
+	for _, want := range []byte("\r\n") {
+		if ch, ok = dec.readByte(); !ok {
+			return nil, false
+		} else if ch != want {
+			return nil, dec.returnErr(fmt.Errorf("imapwire: expected CRLF after a literal's size"))
+		}
+		raw = append(raw, ch)
+	}
+	for ; size > 0; size-- {
+		if ch, ok = dec.readByte(); !ok {
+			return nil, false
+		}
+		raw = append(raw, ch)
+	}
+	return raw, true
+}
+
+// NewRawDecoder returns a decoder over raw, such as bytes from RawList, with
+// this decoder's side and options.
+func (dec *Decoder) NewRawDecoder(raw []byte) *Decoder {
+	sub := NewDecoder(bufio.NewReader(bytes.NewReader(raw)), dec.side)
+	sub.CheckBufferedLiteralFunc = dec.CheckBufferedLiteralFunc
+	sub.QuotedUTF8 = dec.QuotedUTF8
+	return sub
 }
 
 func (dec *Decoder) numberStr() (s string, ok bool) {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -184,5 +185,52 @@ func TestFetch_bodyStructureNonCompliant(t *testing.T) {
 		} else if len(msgs) != 1 || !tc.check(msgs[0].BodyStructure) {
 			t.Errorf("%v: BodyStructure = %#v", tc.name, msgs)
 		}
+	}
+}
+
+func TestFetch_envelopeMalformed(t *testing.T) {
+	// Envelopes that can't be parsed, in the shapes servers send them: a stray SP
+	// inside an address, a missing field, and an extra address field. Each
+	// message still gets its UID and body, with a nil envelope, and the message
+	// after it is parsed normally instead of the FETCH failing and the
+	// connection closing.
+	const body = "Subject: hi\r\n\r\nhello"
+	good := `(NIL "next" (("Ann" NIL "ann" "example.org")) NIL NIL NIL NIL NIL NIL "<m@example.org>")`
+	for _, envelope := range []string{
+		`(NIL "hi" (("Bob"  NIL "bob" "example.org")) NIL NIL NIL NIL NIL NIL "<x@example.org>")`,
+		`(NIL "hi" (("Bob" NIL "bob" "example.org")) NIL NIL NIL NIL NIL NIL)`,
+		`(NIL "hi" NIL NIL NIL (("Bob" NIL "bob" "example.org" "Hx")) NIL NIL NIL "<x@example.org>")`,
+		`(NIL "a ) b" (("Bob" NIL bob example.org)) NIL NIL NIL NIL NIL NIL NIL)`,
+	} {
+		clientConn, serverConn := net.Pipe()
+		client := imapclient.New(clientConn, nil)
+
+		go func() {
+			serverConn.Write([]byte("* OK ready\r\n"))
+			if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
+				return
+			}
+			serverConn.Write([]byte("* 1 FETCH (UID 1 ENVELOPE " + envelope + " BODY[] {" + strconv.Itoa(len(body)) + "}\r\n" + body + ")\r\n" +
+				"* 2 FETCH (UID 2 ENVELOPE " + good + " BODY[] {" + strconv.Itoa(len(body)) + "}\r\n" + body + ")\r\n" +
+				"T1 OK done\r\n"))
+		}()
+
+		options := &imap.FetchOptions{Envelope: true, BodySection: []*imap.FetchItemBodySection{{}}}
+		msgs, err := client.Fetch(imap.SeqSetNum(1, 2), options).Collect()
+		switch {
+		case err != nil:
+			t.Errorf("Fetch(ENVELOPE %v) = %v", envelope, err)
+		case len(msgs) != 2 || msgs[0].UID != 1 || msgs[1].UID != 2:
+			t.Errorf("Fetch(ENVELOPE %v) = %v, want UIDs 1 and 2", envelope, msgs)
+		case msgs[0].Envelope != nil:
+			t.Errorf("Fetch(ENVELOPE %v) envelope = %+v, want nil", envelope, msgs[0].Envelope)
+		case len(msgs[0].BodySection) != 1 || string(msgs[0].BodySection[0].Bytes) != body:
+			t.Errorf("Fetch(ENVELOPE %v) body = %v, want the body", envelope, msgs[0].BodySection)
+		case msgs[1].Envelope == nil || msgs[1].Envelope.Subject != "next" || msgs[1].Envelope.MessageID != "m@example.org":
+			t.Errorf("Fetch(ENVELOPE %v) next envelope = %+v", envelope, msgs[1].Envelope)
+		}
+
+		client.Close()
+		serverConn.Close()
 	}
 }
