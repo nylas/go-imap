@@ -172,6 +172,38 @@ func TestRawListBudget(t *testing.T) {
 	}
 }
 
+func TestRawListLiteralSizeOverflowsBudget(t *testing.T) {
+	// A size near math.MaxInt64, added to the header bytes already counted,
+	// would wrap the count around. The list must still go over its budget, so
+	// the literal is discarded rather than checked and buffered.
+	dec := newTestDecoder("(a {9223372036854775807}\r\nhello b)\r\n")
+	buffered := false
+	dec.CheckBufferedLiteralFunc = func(size int64, nonSync bool) error {
+		buffered = true
+		return nil
+	}
+	raw, complete, _ := dec.RawList(64)
+	if buffered || complete || raw != nil {
+		t.Errorf("RawList with a MaxInt64 size = %q, complete %v, buffered %v; want it over its budget and not buffered", raw, complete, buffered)
+	}
+}
+
+func TestRawListNonSyncLiteralBudget(t *testing.T) {
+	// The "+" of a non-synchronizing literal header counts against the budget:
+	// "(a {3+}\r\nxyz)" is 13 bytes on the wire.
+	const s = "(a {3+}\r\nxyz)"
+	for _, tc := range []struct {
+		max      int64
+		complete bool
+	}{{13, true}, {12, false}} {
+		dec := newTestDecoder(s + "\r\n")
+		_, complete, ok := dec.RawList(tc.max)
+		if !ok || complete != tc.complete || !dec.ExpectCRLF() {
+			t.Errorf("RawList(%q, %d) = complete %v, %v; want complete %v", s, tc.max, complete, dec.Err(), tc.complete)
+		}
+	}
+}
+
 func TestRawListLiteralSizeBounded(t *testing.T) {
 	// A zero-padded size far longer than the budget is summed as it is read, so
 	// it takes no memory, and the literal is read past.

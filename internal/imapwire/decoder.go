@@ -375,11 +375,18 @@ type rawList struct {
 }
 
 // count records n more input bytes, and drops buf once they pass maxBytes.
+// n is compared with the remaining budget rather than added first, so a
+// literal size near math.MaxInt64 can't wrap read around and keep the list
+// under its budget. Once the list is over, nothing more is counted.
 func (l *rawList) count(n int64) {
-	l.read += n
-	if !l.over && l.read > l.maxBytes {
-		l.over, l.buf = true, nil
+	if l.over {
+		return
 	}
+	if n > l.maxBytes-l.read {
+		l.over, l.buf = true, nil
+		return
+	}
+	l.read += n
 }
 
 // add records b as read and keeps it while the list is within its budget.
@@ -450,11 +457,11 @@ func (l *rawList) literal() bool {
 	if !dec.Expect(digits > 0, "literal size") {
 		return false
 	}
+	before := dec.readBytes
 	nonSync := false
 	if dec.side == ConnSideServer {
 		nonSync = dec.acceptByte('+')
 	}
-	before := dec.readBytes
 	if !dec.ExpectSpecial('}') || !dec.ExpectCRLF() {
 		return false
 	}

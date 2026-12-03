@@ -55,7 +55,7 @@ func TestFetch_envelopeNonCompliant(t *testing.T) {
 		client := imapclient.New(clientConn, nil)
 
 		go func() {
-			serverConn.Write([]byte("* OK ready\r\n"))
+			serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"))
 			if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
 				return
 			}
