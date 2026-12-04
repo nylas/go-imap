@@ -344,6 +344,9 @@ func (dec *Decoder) RawList(maxBytes int64) (raw []byte, complete, ok bool) {
 		if !ok {
 			return nil, false, false
 		}
+		if l.endsLine(ch) {
+			return nil, false, dec.returnErr(fmt.Errorf("imapwire: list doesn't end on its line"))
+		}
 		l.add(ch)
 		switch ch {
 		case '(':
@@ -354,8 +357,6 @@ func (dec *Decoder) RawList(maxBytes int64) (raw []byte, complete, ok bool) {
 			if !l.quoted() {
 				return nil, false, false
 			}
-		case '\r', '\n':
-			return nil, false, dec.returnErr(fmt.Errorf("imapwire: list doesn't end on its line"))
 		}
 	}
 	if l.over {
@@ -397,6 +398,20 @@ func (l *rawList) add(b ...byte) {
 	}
 }
 
+// endsLine reports whether ch, just read, starts a line ending: a LF, or a CR
+// followed by a LF, which is consumed. A bare CR is an ordinary byte, as Quoted
+// reads it.
+func (l *rawList) endsLine(ch byte) bool {
+	switch ch {
+	case '\n':
+		return true
+	case '\r':
+		return l.dec.acceptByte('\n')
+	default:
+		return false
+	}
+}
+
 // quoted reads the rest of a quoted string, closing quote included. A
 // backslash escapes the byte after it, which must not end the line either.
 func (l *rawList) quoted() bool {
@@ -413,7 +428,7 @@ func (l *rawList) quoted() bool {
 				return false
 			}
 		}
-		if ch == '\r' || ch == '\n' {
+		if l.endsLine(ch) {
 			return dec.returnErr(fmt.Errorf("imapwire: quoted string doesn't end on its line"))
 		}
 		l.add(ch)
@@ -492,10 +507,18 @@ func (l *rawList) literal() bool {
 }
 
 // NewRawDecoder returns a decoder over raw, such as bytes from RawList, with
-// this decoder's side and options.
+// this decoder's side and QuotedUTF8 option. CheckBufferedLiteralFunc isn't
+// kept: RawList already called it for each literal it kept, on the live
+// decoder, and calling it again for the same literal could, on a server, send
+// a second continuation request.
 func (dec *Decoder) NewRawDecoder(raw []byte) *Decoder {
-	sub := NewDecoder(bufio.NewReader(bytes.NewReader(raw)), dec.side)
-	sub.CheckBufferedLiteralFunc = dec.CheckBufferedLiteralFunc
+	// raw is already in memory, so the buffer only needs to cover it, up to
+	// bufio's default size.
+	size := len(raw)
+	if size > 4096 {
+		size = 4096
+	}
+	sub := NewDecoder(bufio.NewReaderSize(bytes.NewReader(raw), size), dec.side)
 	sub.QuotedUTF8 = dec.QuotedUTF8
 	return sub
 }

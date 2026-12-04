@@ -221,3 +221,52 @@ func TestRawListLiteralSizeBounded(t *testing.T) {
 		t.Errorf("RawList with an overflowing size = %q, want an error", raw)
 	}
 }
+
+func TestRawListBareCR(t *testing.T) {
+	// A bare CR is an ordinary byte, as Quoted reads it, in a quoted string,
+	// after a backslash and between items. Only a CRLF or a lone LF ends the line.
+	for _, s := range []string{"(\"a\rb\" c)", "(\"a\\\rb\" c)", "(a\rb c)"} {
+		dec := newTestDecoder(s + "\r\n")
+		if raw, complete, ok := dec.RawList(testRawListMax); !ok || !complete || string(raw) != s || !dec.ExpectCRLF() {
+			t.Errorf("RawList(%q) = %q, complete %v, %v; want the whole list then CRLF", s, raw, complete, dec.Err())
+		}
+	}
+	for _, s := range []string{"(\"a\r\nb\" c)\r\n", "(\"a\nb\" c)\r\n", "(a\r\nb c)\r\n"} {
+		dec := newTestDecoder(s)
+		if raw, _, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
+			t.Errorf("RawList(%q) = %q, want an error", s, raw)
+		}
+	}
+}
+
+func TestNewRawDecoderLiteralCallback(t *testing.T) {
+	// RawList checks each literal it keeps on the live decoder, once. Decoding the
+	// kept bytes again must not check it a second time: on a server, that call
+	// can send another continuation request.
+	dec := newTestDecoder("(a {2}\r\nhi)\r\n")
+	calls := 0
+	dec.CheckBufferedLiteralFunc = func(size int64, nonSync bool) error {
+		calls++
+		return nil
+	}
+	raw, complete, ok := dec.RawList(testRawListMax)
+	if !ok || !complete || calls != 1 {
+		t.Fatalf("RawList() = %v, complete %v, %d callbacks; want 1", dec.Err(), complete, calls)
+	}
+	sub := dec.NewRawDecoder(raw)
+	var items []string
+	err := sub.ExpectList(func() error {
+		var item string
+		if !sub.ExpectAString(&item) {
+			return sub.Err()
+		}
+		items = append(items, item)
+		return nil
+	})
+	if err != nil || strings.Join(items, ",") != "a,hi" || !sub.EOF() {
+		t.Errorf("NewRawDecoder() decoded %q, %v; want [a hi] then EOF", items, err)
+	}
+	if calls != 1 {
+		t.Errorf("replaying the list made %d more callbacks, want 0", calls-1)
+	}
+}

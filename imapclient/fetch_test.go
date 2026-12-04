@@ -306,3 +306,35 @@ func TestFetch_envelopeTooLarge(t *testing.T) {
 		t.Errorf("next envelope = %+v", msgs[1].Envelope)
 	}
 }
+
+func TestFetch_envelopeBareCR(t *testing.T) {
+	// A bare CR in a quoted subject is kept, as readEnvelope reads it, and the
+	// next message still arrives.
+	good := `(NIL "next" NIL NIL NIL NIL NIL NIL NIL "<m@example.org>")`
+	clientConn, serverConn := net.Pipe()
+	client := imapclient.New(clientConn, nil)
+	defer client.Close()
+	defer serverConn.Close()
+
+	go func() {
+		serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1] ready\r\n"))
+		if _, err := bufio.NewReader(serverConn).ReadString('\n'); err != nil {
+			return
+		}
+		serverConn.Write([]byte("* 1 FETCH (UID 1 ENVELOPE (NIL \"a\rb\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n" +
+			"* 2 FETCH (UID 2 ENVELOPE " + good + ")\r\n" +
+			"T1 OK done\r\n"))
+	}()
+
+	msgs, err := client.Fetch(imap.SeqSetNum(1, 2), &imap.FetchOptions{Envelope: true}).Collect()
+	switch {
+	case err != nil:
+		t.Fatalf("Fetch() = %v", err)
+	case len(msgs) != 2 || msgs[0].UID != 1 || msgs[1].UID != 2:
+		t.Fatalf("Fetch() = %v, want UIDs 1 and 2", msgs)
+	case msgs[0].Envelope == nil || msgs[0].Envelope.Subject != "a\rb":
+		t.Errorf("envelope with a bare CR = %+v, want subject %q", msgs[0].Envelope, "a\rb")
+	case msgs[1].Envelope == nil || msgs[1].Envelope.Subject != "next":
+		t.Errorf("next envelope = %+v", msgs[1].Envelope)
+	}
+}
