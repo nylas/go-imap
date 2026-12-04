@@ -1,6 +1,7 @@
 package imapclient_test
 
 import (
+	"bytes"
 	"io"
 	"log"
 	"time"
@@ -45,7 +46,11 @@ func ExampleClient() {
 		if err != nil {
 			log.Fatalf("failed to fetch first message in INBOX: %v", err)
 		}
-		log.Printf("subject of first message in INBOX: %v", messages[0].Envelope.Subject)
+		// Envelope is nil if the server sent one that can't be parsed or that is
+		// too large to keep.
+		if envelope := messages[0].Envelope; envelope != nil {
+			log.Printf("subject of first message in INBOX: %v", envelope.Subject)
+		}
 	}
 
 	if err := c.Logout().Wait(); err != nil {
@@ -73,7 +78,9 @@ func ExampleClient_pipelining() {
 	if messages, err := fetchCmd.Collect(); err != nil {
 		log.Fatalf("failed to fetch message: %v", err)
 	} else {
-		log.Printf("Subject: %v", messages[0].Envelope.Subject)
+		if envelope := messages[0].Envelope; envelope != nil {
+			log.Printf("Subject: %v", envelope.Subject)
+		}
 	}
 }
 
@@ -160,7 +167,14 @@ func ExampleClient_Fetch() {
 	header := msg.FindBodySection(bodySection)
 
 	log.Printf("Flags: %v", msg.Flags)
-	log.Printf("Subject: %v", msg.Envelope.Subject)
+	// Envelope is nil if the server sent one that can't be parsed or that is too
+	// large to keep. The subject can then be read from the message header.
+	if msg.Envelope != nil {
+		log.Printf("Subject: %v", msg.Envelope.Subject)
+	} else if mr, err := mail.CreateReader(bytes.NewReader(header)); err == nil {
+		subject, _ := mr.Header.Subject()
+		log.Printf("Subject: %v", subject)
+	}
 	log.Printf("Header:\n%v", string(header))
 }
 
