@@ -190,7 +190,8 @@ func TestFetch_bodyStructureNonCompliant(t *testing.T) {
 
 func TestFetch_envelopeMalformed(t *testing.T) {
 	// Envelopes that can't be parsed, in the shapes servers send them: a stray SP
-	// inside an address, a missing field, and an extra address field. Each
+	// inside an address, a missing field, an extra address field, unquoted
+	// strings, and an unquoted subject in braces that isn't a literal. Each
 	// message still gets its UID and body, with a nil envelope, and the message
 	// after it is parsed normally instead of the FETCH failing and the
 	// connection closing.
@@ -201,6 +202,8 @@ func TestFetch_envelopeMalformed(t *testing.T) {
 		`(NIL "hi" (("Bob" NIL "bob" "example.org")) NIL NIL NIL NIL NIL NIL)`,
 		`(NIL "hi" NIL NIL NIL (("Bob" NIL "bob" "example.org" "Hx")) NIL NIL NIL "<x@example.org>")`,
 		`(NIL "a ) b" (("Bob" NIL bob example.org)) NIL NIL NIL NIL NIL NIL NIL)`,
+		`(NIL draft (("Bob" NIL "bob" "example.org")) NIL NIL NIL NIL NIL NIL "<x@example.org>")`,
+		`(NIL {draft} (("Bob" NIL "bob" "example.org")) NIL NIL NIL NIL NIL NIL "<x@example.org>")`,
 	} {
 		clientConn, serverConn := net.Pipe()
 		client := imapclient.New(clientConn, nil)

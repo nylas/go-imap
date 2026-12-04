@@ -176,7 +176,7 @@ func TestRawListLiteralSizeOverflowsBudget(t *testing.T) {
 	// A size near math.MaxInt64, added to the header bytes already counted,
 	// would wrap the count around. The list must still go over its budget, so
 	// the literal is discarded rather than checked and buffered.
-	dec := newTestDecoder("(a {9223372036854775807}\r\nhello b)\r\n")
+	dec := imapwire.NewDecoder(bufio.NewReader(strings.NewReader("(a {9223372036854775807}\r\nhello b)\r\n")), imapwire.ConnSideClient)
 	buffered := false
 	dec.CheckBufferedLiteralFunc = func(size int64, nonSync bool) error {
 		buffered = true
@@ -268,5 +268,54 @@ func TestNewRawDecoderLiteralCallback(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("replaying the list made %d more callbacks, want 0", calls-1)
+	}
+}
+
+func TestRawListBraceWithoutSize(t *testing.T) {
+	// A "{" that a digit doesn't follow, as in an unquoted "{draft}", isn't a
+	// literal: it's kept as an ordinary byte and the list is read to its end.
+	for _, s := range []string{"(a {draft} b)", "(a { b)", "(a {} b)", "({)"} {
+		dec := newTestDecoder(s + " rest\r\n")
+		var rest string
+		if raw, complete, ok := dec.RawList(testRawListMax); !ok || !complete || string(raw) != s {
+			t.Errorf("RawList(%q) = %q, complete %v, %v; want the whole list", s, raw, complete, dec.Err())
+		} else if !dec.ExpectSP() || !dec.ExpectAtom(&rest) || rest != "rest" || !dec.ExpectCRLF() {
+			t.Errorf("RawList(%q) left the decoder inside the list: %v", s, dec.Err())
+		}
+	}
+	// The list must still end on its line.
+	for _, s := range []string{"(a {draft\r\n b)\r\n", "(a {\r\n b)\r\n", "(a {\n b)\r\n"} {
+		dec := newTestDecoder(s)
+		if raw, _, ok := dec.RawList(testRawListMax); ok || dec.Err() == nil {
+			t.Errorf("RawList(%q) = %q, want an error", s, raw)
+		}
+	}
+}
+
+func TestRawListLiteralCallbackOverBudget(t *testing.T) {
+	// On a server, the callback sends the continuation request a synchronizing
+	// literal waits for, so it runs once even for a literal past the budget,
+	// before its payload is discarded. On a client, a discarded literal isn't
+	// buffered, so it isn't checked.
+	for _, tc := range []struct {
+		side  imapwire.ConnSide
+		calls int
+	}{{imapwire.ConnSideServer, 1}, {imapwire.ConnSideClient, 0}} {
+		dec := imapwire.NewDecoder(bufio.NewReader(strings.NewReader("(a {100}\r\n"+strings.Repeat("x", 100)+" b) rest\r\n")), tc.side)
+		calls := 0
+		dec.CheckBufferedLiteralFunc = func(size int64, nonSync bool) error {
+			calls++
+			if size != 100 || nonSync {
+				t.Errorf("side %v: callback(%d, %v), want (100, false)", tc.side, size, nonSync)
+			}
+			return nil
+		}
+		var rest string
+		raw, complete, ok := dec.RawList(64)
+		if !ok || complete || raw != nil || calls != tc.calls {
+			t.Errorf("side %v: RawList(64) = %q, complete %v, %d callbacks, %v; want over budget with %d callbacks", tc.side, raw, complete, calls, dec.Err(), tc.calls)
+		} else if !dec.ExpectSP() || !dec.ExpectAtom(&rest) || rest != "rest" {
+			t.Errorf("side %v: RawList(64) left the decoder inside the list: %v", tc.side, dec.Err())
+		}
 	}
 }

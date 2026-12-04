@@ -449,6 +449,18 @@ func (l *rawList) literal() bool {
 	if !dec.ExpectSpecial('{') {
 		return false
 	}
+	// A "{" that a digit doesn't follow can't start a literal, such as in an
+	// unquoted "{draft}". It's kept as an ordinary byte, so the list is still
+	// read to its end and the caller's parser can reject it.
+	ch, ok := dec.readByte()
+	if !ok {
+		return false
+	}
+	dec.mustUnreadByte()
+	if ch < '0' || ch > '9' {
+		l.add('{')
+		return true
+	}
 	l.count(1)
 	var size int64
 	digits := 0
@@ -483,6 +495,16 @@ func (l *rawList) literal() bool {
 	l.count(dec.readBytes - before)
 
 	l.count(size)
+	// The callback runs on the live decoder, once per literal, before its
+	// payload is read. A kept literal is buffered, so it's checked. A literal
+	// past the budget is discarded, not buffered, but on a server the callback
+	// also sends the continuation request a synchronizing literal waits for, so
+	// it still runs there.
+	if dec.CheckBufferedLiteralFunc != nil && (!l.over || dec.side == ConnSideServer) {
+		if err := dec.CheckBufferedLiteralFunc(size, nonSync); err != nil {
+			return dec.returnErr(err)
+		}
+	}
 	lit := &LiteralReader{dec: dec, size: size, r: io.LimitReader(dec.r, size)}
 	dec.literal = true
 	if l.over {
@@ -490,12 +512,6 @@ func (l *rawList) literal() bool {
 			return dec.returnErr(err)
 		}
 		return true
-	}
-	if dec.CheckBufferedLiteralFunc != nil {
-		if err := dec.CheckBufferedLiteralFunc(size, nonSync); err != nil {
-			lit.cancel()
-			return dec.returnErr(err)
-		}
 	}
 	l.buf = append(l.buf, "{"+strconv.FormatInt(size, 10)+"}\r\n"...)
 	var payload bytes.Buffer
