@@ -2,9 +2,11 @@ package imapwire
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -311,6 +313,230 @@ func (dec *Decoder) DiscardValue() bool {
 
 	dec.Expect(false, "value")
 	return false
+}
+
+// RawList reads a parenthesized list and returns its raw bytes, parentheses
+// included, without decoding its contents. Quoted strings and literals are
+// skipped whole, so parentheses inside them don't count. A literal's header
+// follows the decoder's literal syntax (a SP before CRLF, a lone LF, a
+// zero-padded size) and is re-emitted as "{n}" CRLF and its bytes.
+//
+// Memory is bounded by maxBytes. Once the list has taken more than maxBytes of
+// input, literal headers and payloads included, RawList stops keeping it, but
+// still reads on to the list's end, discarding literal payloads as it reads
+// them, so the decoder is left after the list. It then returns complete false
+// and no bytes. It fails when the list doesn't end on the current line, as when
+// a quote is never closed.
+func (dec *Decoder) RawList(maxBytes int64) (raw []byte, complete, ok bool) {
+	if !dec.ExpectSpecial('(') {
+		return nil, false, false
+	}
+	l := rawList{dec: dec, maxBytes: maxBytes}
+	l.add('(')
+	for depth := 1; depth > 0; {
+		if dec.PeekSpecial('{') {
+			if !l.literal() {
+				return nil, false, false
+			}
+			continue
+		}
+		ch, ok := dec.readByte()
+		if !ok {
+			return nil, false, false
+		}
+		if l.endsLine(ch) {
+			return nil, false, dec.returnErr(fmt.Errorf("imapwire: list doesn't end on its line"))
+		}
+		l.add(ch)
+		switch ch {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case '"':
+			if !l.quoted() {
+				return nil, false, false
+			}
+		}
+	}
+	if l.over {
+		return nil, false, true
+	}
+	return l.buf, true, true
+}
+
+// rawList keeps a list's bytes for RawList until they take more than maxBytes
+// of input, and then only counts them.
+type rawList struct {
+	dec      *Decoder
+	maxBytes int64
+	buf      []byte
+	read     int64 // Input bytes read so far.
+	over     bool  // The list took more than maxBytes, so buf was dropped.
+}
+
+// count records n more input bytes, and drops buf once they pass maxBytes.
+// n is compared with the remaining budget rather than added first, so a
+// literal size near math.MaxInt64 can't wrap read around and keep the list
+// under its budget. Once the list is over, nothing more is counted.
+func (l *rawList) count(n int64) {
+	if l.over {
+		return
+	}
+	if n > l.maxBytes-l.read {
+		l.over, l.buf = true, nil
+		return
+	}
+	l.read += n
+}
+
+// add records b as read and keeps it while the list is within its budget.
+func (l *rawList) add(b ...byte) {
+	l.count(int64(len(b)))
+	if !l.over {
+		l.buf = append(l.buf, b...)
+	}
+}
+
+// endsLine reports whether ch, just read, starts a line ending: a LF, or a CR
+// followed by a LF, which is consumed. A bare CR is an ordinary byte, as Quoted
+// reads it.
+func (l *rawList) endsLine(ch byte) bool {
+	switch ch {
+	case '\n':
+		return true
+	case '\r':
+		return l.dec.acceptByte('\n')
+	default:
+		return false
+	}
+}
+
+// quoted reads the rest of a quoted string, closing quote included. A
+// backslash escapes the byte after it, which must not end the line either.
+func (l *rawList) quoted() bool {
+	dec := l.dec
+	for {
+		ch, ok := dec.readByte()
+		if !ok {
+			return false
+		}
+		escaped := ch == '\\'
+		if escaped {
+			l.add(ch)
+			if ch, ok = dec.readByte(); !ok {
+				return false
+			}
+		}
+		if l.endsLine(ch) {
+			return dec.returnErr(fmt.Errorf("imapwire: quoted string doesn't end on its line"))
+		}
+		l.add(ch)
+		if ch == '"' && !escaped {
+			return true
+		}
+	}
+}
+
+// literal reads a literal: "{", its size, "}" and a line ending, as
+// LiteralReader accepts them, then its payload. The size's digits are summed as
+// they are read, so a long zero-padded size takes no memory, and every header
+// byte counts against the budget. The literal is kept as "{n}" CRLF and its
+// bytes while the list is within its budget, and its payload is discarded
+// otherwise.
+func (l *rawList) literal() bool {
+	dec := l.dec
+	if !dec.ExpectSpecial('{') {
+		return false
+	}
+	// A "{" that a digit doesn't follow can't start a literal, such as in an
+	// unquoted "{draft}". It's kept as an ordinary byte, so the list is still
+	// read to its end and the caller's parser can reject it.
+	ch, ok := dec.readByte()
+	if !ok {
+		return false
+	}
+	dec.mustUnreadByte()
+	if ch < '0' || ch > '9' {
+		l.add('{')
+		return true
+	}
+	l.count(1)
+	var size int64
+	digits := 0
+	for {
+		ch, ok := dec.readByte()
+		if !ok {
+			return false
+		}
+		if ch < '0' || ch > '9' {
+			dec.mustUnreadByte()
+			break
+		}
+		digit := int64(ch - '0')
+		if size > (math.MaxInt64-digit)/10 {
+			return dec.returnErr(fmt.Errorf("imapwire: literal size is too large"))
+		}
+		size = size*10 + digit
+		digits++
+		l.count(1)
+	}
+	if !dec.Expect(digits > 0, "literal size") {
+		return false
+	}
+	before := dec.readBytes
+	nonSync := false
+	if dec.side == ConnSideServer {
+		nonSync = dec.acceptByte('+')
+	}
+	if !dec.ExpectSpecial('}') || !dec.ExpectCRLF() {
+		return false
+	}
+	l.count(dec.readBytes - before)
+
+	l.count(size)
+	// The callback runs on the live decoder, once per literal, before its
+	// payload is read. A kept literal is buffered, so it's checked. A literal
+	// past the budget is discarded, not buffered, but on a server the callback
+	// also sends the continuation request a synchronizing literal waits for, so
+	// it still runs there.
+	if dec.CheckBufferedLiteralFunc != nil && (!l.over || dec.side == ConnSideServer) {
+		if err := dec.CheckBufferedLiteralFunc(size, nonSync); err != nil {
+			return dec.returnErr(err)
+		}
+	}
+	lit := &LiteralReader{dec: dec, size: size, r: io.LimitReader(dec.r, size)}
+	dec.literal = true
+	if l.over {
+		if _, err := io.Copy(io.Discard, lit); err != nil {
+			return dec.returnErr(err)
+		}
+		return true
+	}
+	l.buf = append(l.buf, "{"+strconv.FormatInt(size, 10)+"}\r\n"...)
+	var payload bytes.Buffer
+	if _, err := io.Copy(&payload, lit); err != nil {
+		return dec.returnErr(err)
+	}
+	l.buf = append(l.buf, payload.Bytes()...)
+	return true
+}
+
+// NewRawDecoder returns a decoder over raw, such as bytes from RawList, with
+// this decoder's side and QuotedUTF8 option. CheckBufferedLiteralFunc isn't
+// kept: RawList already called it for each literal it kept, on the live
+// decoder, and calling it again for the same literal could, on a server, send
+// a second continuation request.
+func (dec *Decoder) NewRawDecoder(raw []byte) *Decoder {
+	// raw is already in memory, so the buffer only needs to cover it, up to
+	// bufio's default size.
+	size := len(raw)
+	if size > 4096 {
+		size = 4096
+	}
+	sub := NewDecoder(bufio.NewReaderSize(bytes.NewReader(raw), size), dec.side)
+	sub.QuotedUTF8 = dec.QuotedUTF8
+	return sub
 }
 
 func (dec *Decoder) numberStr() (s string, ok bool) {
